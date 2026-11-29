@@ -1,0 +1,70 @@
+// Jenkinsfile.prod -- build the todo app and deploy it to production.
+//
+// Production = webserver dmz010 (app behind nginx) + database dmz020.
+// Credentials are created by Jenkins Configuration as Code (Ansible role jenkins).
+
+properties([
+    disableConcurrentBuilds(),
+    pipelineTriggers([pollSCM('H/2 * * * *')])
+])
+
+node {
+    stage('Checkout') {
+        checkout scm
+    }
+
+    stage('Build') {
+        sh 'docker build -t todoapp:prod TodoApp'
+    }
+
+    withCredentials([
+        sshUserPrivateKey(credentialsId: 'dmz010-deploy', keyFileVariable: 'KEY'),
+        string(credentialsId: 'todo-db-password', variable: 'DB_PW')
+    ]) {
+        withEnv(['PROD=deploy@192.0.2.10', 'DB_HOST=192.0.2.20']) {
+
+            stage('Ship image') {
+                // Copy the image built here to the webserver over SSH
+                sh '''
+                  SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
+                  docker save todoapp:prod | gzip | $SSH 'gunzip | docker load'
+                '''
+            }
+
+            stage('Database schema') {
+                // schema.sql uses CREATE TABLE IF NOT EXISTS, so this is safe
+                // to run on every deploy
+                sh '''
+                  SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
+                  $SSH "docker run --rm -i mariadb:11 mariadb -h $DB_HOST -u todo_usr --password='$DB_PW' todo_db" < TodoApp/schema.sql
+                '''
+            }
+
+            stage('Deploy') {
+                // Only published on 127.0.0.1: nginx is the single entry point
+                sh '''
+                  SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
+                  $SSH "docker rm -f todoapp >/dev/null 2>&1 || true"
+                  $SSH "docker run -d --name todoapp --restart unless-stopped -p 127.0.0.1:8081:8080 -e ASPNETCORE_ENVIRONMENT=Production -e 'ConnectionStrings__TodoDb=Server=$DB_HOST;Port=3306;Database=todo_db;User=todo_usr;Password=$DB_PW;' todoapp:prod"
+                '''
+            }
+
+            stage('Test') {
+                // Through nginx and TLS, exactly like a visitor
+                sh '''
+                  SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
+                  for i in $(seq 1 20); do
+                    if curl -skf --resolve www.infra.lan:443:192.0.2.10 https://www.infra.lan/ > /dev/null; then
+                      echo "Production OK"
+                      exit 0
+                    fi
+                    sleep 3
+                  done
+                  echo "Production does not respond. Last log lines of the app:"
+                  $SSH "docker logs --tail 30 todoapp"
+                  exit 1
+                '''
+            }
+        }
+    }
+}
