@@ -1,6 +1,10 @@
-// Jenkinsfile.prod -- build the todo app and deploy it to production.
+// Jenkinsfile.prod -- build the todo app on the production webserver and
+// deploy it there.
 //
 // Production = webserver dmz010 (app behind nginx) + database dmz020.
+// Jenkins only sends small SSH commands through the router r001 (its
+// throughput is limited to 1 Mbit/s). The webserver fetches the source code
+// from GitHub itself and builds the image locally.
 // Credentials are created by Jenkins Configuration as Code (Ansible role jenkins).
 
 properties([
@@ -9,25 +13,29 @@ properties([
 ])
 
 node {
-    stage('Checkout') {
-        checkout scm
-    }
+    def source
 
-    stage('Build') {
-        sh 'docker build -t todoapp:prod TodoApp'
+    stage('Checkout') {
+        // Only to know which commit to deploy, and for schema.sql
+        source = checkout scm
     }
 
     withCredentials([
         sshUserPrivateKey(credentialsId: 'dmz010-deploy', keyFileVariable: 'KEY'),
         string(credentialsId: 'todo-db-password', variable: 'DB_PW')
     ]) {
-        withEnv(['PROD=deploy@192.0.2.10', 'DB_HOST=192.0.2.20']) {
+        withEnv([
+            'PROD=deploy@192.0.2.10',
+            'DB_HOST=192.0.2.20',
+            "REPO=${source.GIT_URL}",
+            "COMMIT=${source.GIT_COMMIT}"
+        ]) {
 
-            stage('Ship image') {
-                // Copy the image built here to the webserver over SSH
+            stage('Build on webserver') {
+                // Exactly the commit that triggered this build
                 sh '''
                   SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
-                  docker save todoapp:prod | gzip | $SSH 'gunzip | docker load'
+                  $SSH "rm -rf todoapp-src && git clone --quiet $REPO todoapp-src && cd todoapp-src && git checkout --quiet $COMMIT && docker build -t todoapp:prod TodoApp"
                 '''
             }
 
@@ -36,7 +44,7 @@ node {
                 // to run on every deploy
                 sh '''
                   SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
-                  $SSH "docker run --rm -i mariadb:11 mariadb -h $DB_HOST -u todo_usr --password='$DB_PW' todo_db" < TodoApp/schema.sql
+                  $SSH "docker run --rm -i mariadb:11 mariadb -h $DB_HOST -u todo_usr --password='$DB_PW' todo_db < todoapp-src/TodoApp/schema.sql"
                 '''
             }
 
@@ -50,7 +58,7 @@ node {
             }
 
             stage('Test') {
-                // Through nginx and TLS, exactly like a visitor
+                // Through the router, nginx and TLS, exactly like a visitor
                 sh '''
                   SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new $PROD"
                   for i in $(seq 1 20); do
